@@ -12,6 +12,7 @@ import sys
 
 import assessment
 import claimcheck
+import externalspec
 import facts
 import github
 import ledger
@@ -45,17 +46,28 @@ def short(agent_type: str) -> str:
 
 
 # None is a PR no launch has bound: only a launch whose spec was refused in log mode opens a round and binds nothing.
-Spec = specbinding.Folder | specbinding.NoSpec | None
+Spec = specbinding.Folder | specbinding.NoSpec | specbinding.External | None
 
 
 def bound_spec(state: dict) -> Spec:
+    """What the PR is graded against: a spec the user bound it to outside the repo, else the value a launch bound."""
+    if "external_spec" in state:
+        return externalspec.as_spec(state["external_spec"])
     return specbinding.parse(state["spec"]) if "spec" in state else None
 
 
 def spec_folder(state: dict) -> str | None:
-    """The spec folder the PR is bound to; None for a PR bound to no spec or not bound yet."""
+    """The spec folder in the repo the PR is bound to; None for a PR bound to no spec, to one kept outside the repo,
+    or not bound yet."""
     spec = bound_spec(state)
     return spec.path if isinstance(spec, specbinding.Folder) else None
+
+
+def spec_to_read(state: dict) -> str | None:
+    """The folder whose spec.md the assessor reads: the bound spec folder, relative to the checkout, or the absolute
+    path of the copy of a spec kept outside the repo; None for a PR bound to no spec or not bound yet."""
+    spec = bound_spec(state)
+    return spec.copy if isinstance(spec, specbinding.External) else spec_folder(state)
 
 
 def _ruled_on(state: dict) -> str:
@@ -67,14 +79,19 @@ def _ruled_on(state: dict) -> str:
             "wrong or a FIX was not actually made:\n" + "\n".join(lines))
 
 
+_GRADE = ("Read it. Every requirement the spec states that the change does not meet is a finding: quote the "
+          "requirement in its title. What the spec excludes bounds what you may ask for.")
+
+
 def _graded_against(spec: Spec, root: str) -> str:
     if spec is None:
         return ""
     if isinstance(spec, specbinding.NoSpec):
         return "\n\nThe caller says this change needs no spec. Raise no finding about an unmet requirement of a spec."
-    return (f"\n\nThis change implements the spec in {spec.path}/spec.md of {root}. Read it. Every requirement the "
-            "spec states that the change does not meet is a finding: quote the requirement in its title. What the spec "
-            "excludes bounds what you may ask for.")
+    if isinstance(spec, specbinding.External):
+        return (f"\n\nThis change implements the spec in {spec.copy}/spec.md, a copy of spec folder {spec.folder} of "
+                f"{spec.repo} at commit {spec.commit[:12]}, kept outside the repo under review. {_GRADE}")
+    return f"\n\nThis change implements the spec in {spec.path}/spec.md of {root}. {_GRADE}"
 
 
 def review_range(decision: policy.Decision, base: str) -> str:
@@ -176,7 +193,7 @@ def review_args(state: dict, rnd: dict, where: worktree.Worktree, decision: poli
     injected = {"worktree": where.root, "stage": rnd["stage"], "round_ref": rnd["ref"],
                 "label": f"{rnd['stage']} review round {rnd['n']} ({rnd['scope']})",
                 "waves": [[reviewer(t) for t in wave] for wave in waves(rnd["stage"], decisions)],
-                "assess": _assess_args(rnd, churned(state, rnd, where.root)), "spec_folder": spec_folder(state)}
+                "assess": _assess_args(rnd, churned(state, rnd, where.root)), "spec_folder": spec_to_read(state)}
     if decisions is not None:
         injected["decisions"] = decisions
     return injected
@@ -184,7 +201,7 @@ def review_args(state: dict, rnd: dict, where: worktree.Worktree, decision: poli
 
 def assess_args(state: dict, rnd: dict, where: worktree.Worktree) -> dict:
     return {"worktree": where.root, "round_ref": rnd["ref"], "findings": rnd["findings"],
-            "assess": _assess_args(rnd, churned(state, rnd, where.root)), "spec_folder": spec_folder(state)}
+            "assess": _assess_args(rnd, churned(state, rnd, where.root)), "spec_folder": spec_to_read(state)}
 
 
 def brief_token(rnd: dict) -> str:
@@ -200,7 +217,7 @@ def brief(state: dict, rnd: dict) -> dict:
         "checkout": rnd["root"],
         "change_under_review": f"git -C {rnd['root']} diff {base}...HEAD",
         "history": f"git -C {rnd['root']} log --oneline {base}..HEAD",
-        "spec_folder": spec_folder(state),
+        "spec_folder": spec_to_read(state),
         "facts": measured,
         "admissible_round_verdicts": policy.admissible_verdicts(rnd, churned=bool(measured["files_at_third_edit"])),
         "escalation": rnd["escalation"],

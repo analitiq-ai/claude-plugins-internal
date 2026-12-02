@@ -35,8 +35,11 @@ class Decision:
 
 def review_call(state: dict | None, stage: str) -> str:
     """The review-round call for `stage`. `spec` is the PR's bound value, quoted so the agent cannot pass another;
-    with no binding yet, or no state at hand, both forms the agent may choose from."""
-    if state is None or "spec" not in state:
+    null for a PR the user bound to a spec kept outside the repo, which the gate reads itself; with no binding yet,
+    or no state at hand, both forms the agent may choose from."""
+    if state is not None and "external_spec" in state:
+        spec = "null"
+    elif state is None or "spec" not in state:
         spec = "'<spec folder>' | null"
     elif state["spec"] is None:
         spec = "null"

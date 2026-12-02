@@ -23,6 +23,16 @@ class NoSpec:
     pass
 
 
+@dataclass(frozen=True)
+class External:
+    """A spec kept outside the repo under review, which the user bound the PR to: spec folder `folder` of the git repo
+    whose top folder is `repo`, at `commit`. Reviewers read `copy`, that folder as the commit holds it."""
+    repo: str
+    folder: str
+    commit: str
+    copy: str
+
+
 def parse(value: object) -> Folder | NoSpec:
     """ValueError when `value` is neither null nor a non-empty string."""
     if value is None:

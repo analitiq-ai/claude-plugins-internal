@@ -72,6 +72,24 @@ that is under review.
    ruling holds it (2); each launch while it is held is refused with the diff again. After the user's
    `unlock`, the next review-round or assess-round launch that gets through binds `spec.md` as it then is. Any
    launch whose spec check passes clears the hold, so a later change, a re-scope's included, is held again.
+
+   A repo that cannot hold its spec (one the user may not commit `specs/` to) keeps it in a git repo of the
+   user's own, `../<repo>.codeworks/` by convention. Only the user binds a PR to it, by typing
+   `bind-spec owner/repo#N <spec folder>[@<commit>]`: the folder by its path (absolute, from `~`, or from the
+   project folder, which no `cd` moves), at the commit named or HEAD. The binding is refused, saying why, when
+   the path is in no git repo, is not a spec folder in it, names no commit, or its `spec.md` is missing or empty
+   at that commit; when the folder is in a checkout whose GitHub origin is the PR's repo; and while the PR's
+   latest round has not ended, since its reviewers were told the spec it opened with, unless the copy that round
+   reads can no longer be made. That check and the binding are one transaction, and a launch reads the binding
+   in its own, never taking a new one while a round has not ended. A binding replaces what bound the PR before, a launch's
+   folder and the hold its changed `spec.md` put on the PR included; it releases no other hold, and the reply
+   says so. That commit's folder is copied into the state folder, and every launch of the PR after that is
+   graded against the copy: each internal reviewer is told to read its `spec.md`, and the assessor's
+   `spec_folder` is its absolute path. Such a launch takes `spec` absent or `null`, and one naming a folder is
+   refused with the binding. A copy that is missing, or whose `spec.md` is not the bound text, is made again
+   from the spec repo; a launch whose copy cannot be made is refused in every mode. A later commit in the spec
+   repo changes nothing until the user binds it. A `RESHAPE_SPEC` ruling on such a PR tells no issue; the
+   unlock's reply names the spec folder and the `bind-spec` line that binds its next commit.
 6. **Claims are checked before they are committed.** Every `git commit` an agent runs, with or without a PR,
    is refused until the `claim-check` workflow has checked that exact staged tree. Readers label each hunk
    code, prose or mixed and quote each claim its text makes, in one of the categories `scripts/briefs.py`
@@ -195,7 +213,7 @@ replay first.
 
 ## What the user types
 
-`unlock`, `override`, `override-merge` and the switch are read from a prompt's first words, by
+`unlock`, `override`, `override-merge`, `bind-spec` and the switch are read from a prompt's first words, by
 one reader. A space, a tab or a line break parts two words, and nothing else does. A word is read whole:
 `unlock #7.` names no PR, since `#7.` is not a number. A PR's name is `owner/repo#N`, in ASCII, its number
 without a leading zero; capitals in it do not matter.
@@ -211,7 +229,7 @@ Off lifts every rule: the commit checks, the order of the stages, locked branche
 ready and merge rules, `--admin` and `gh api` merges included. Nothing is released: locks, counts, holds and
 overrides stay recorded and apply again when it is on.
 
-Still running while off: `unlock`, `override` and `override-merge`; the count of reviewers already running;
+Still running while off: `unlock`, `override`, `override-merge` and `bind-spec`; the count of reviewers already running;
 and the confinement of the plugin's own agents. A launch of `review-round`, `assess-round`, `claim-check` or
 `shim-check` while off is refused, in `log` mode too, with `reviewer on` as the keyword that turns it on,
 and the agent is told to carry on without it.
@@ -226,7 +244,7 @@ The plugin writes in two places:
 
 | Place | Files |
 |---|---|
-| The state folder, `${REVIEWER_STATE_DIR:-${XDG_STATE_HOME:-~/.local/state}/codeworks/reviewer}` | `ledger.db`<br>`inbox/<owner>__<repo>__<pr>.json`<br>`sessions/<session id>.json`, `.held.json`, `.fetch.json`, `.merge.json`, each with a `.lock` beside it<br>`sessions/<session id>.off.json`<br>`gate.log`<br>`errors.log` |
+| The state folder, `${REVIEWER_STATE_DIR:-${XDG_STATE_HOME:-~/.local/state}/codeworks/reviewer}` | `ledger.db`<br>`specs/<commit>-<12 hex>/`<br>`inbox/<owner>__<repo>__<pr>.json`<br>`sessions/<session id>.json`, `.held.json`, `.fetch.json`, `.merge.json`, each with a `.lock` beside it<br>`sessions/<session id>.off.json`<br>`gate.log`<br>`errors.log` |
 | `<main checkout>/.claude/worktrees/` | `shim-<12 hex>/`, the copy of `HEAD` a shim sweeper reads |
 
 In the state folder:
@@ -244,9 +262,15 @@ In the state folder:
     claim id, and each claim's lineage, kept per branch since a commit has no PR
   - `shim_checks (repo, tree)`, `shim_bugs (repo, id)`, `shim_rulings (repo, chain, site)` - the shim checks, the
     bugs (the fixes of one defect) with their line ranges, and the rulings on contested sites
+  - `spec_bindings (repo, pr) -> doc` - the spec kept outside the repo that the user last bound each PR to with
+    `bind-spec`, keyed by the PR's name in lower case: the spec repo's top folder, the spec folder, the commit,
+    the blob id of its `spec.md`, and when and by which prompt it was bound. A launch copies it into the PR's
+    ledger as `external_spec`, in place of `spec`, `spec_blob` and `spec_held`
   - `seen_files (repo, branch, gate, file)` - each file's text as the last completed check saw it, which the
     lineages and the bug ranges of that file are measured in. Rows of the old `claim_holds` and `shim_chains`
     tables stay in a store that has them; nothing reads them
+- `specs/<commit>-<12 hex>/` - the copy of a spec folder kept outside the repo, as `<commit>` holds it, that
+  reviewers of a PR bound to it read; one per commit and folder
 - `inbox/<owner>__<repo>__<pr>.json` - written by `github-pr-review/poll-pr-review.sh` on CLEAN and
   FINDINGS; stored under its PR once per hook event, before anything is judged (`test_poller_contract.py` pins the two ends together)
 - `sessions/<session id>.off.json` - present while the user has the plugin switched off in that session
@@ -269,6 +293,7 @@ python3 scripts/ledger.py unlock --worktree /abs/checkout --reason "why"    # us
 | `scripts/briefs.py` | reviewer list, prompts, audit scope packet, assessor brief |
 | `scripts/reshape.py` | a `RESHAPE_SPEC` ruling's summary, the notice it owes the spec's issue, and what is said when that notice failed - pure |
 | `scripts/specbinding.py` | what a spec folder, a spec.md and a story branch are; the review-round `spec` argument: what it says, whether its folder has a spec folder's shape, whether it matches the PR's binding, and what a changed `spec.md` does to that binding; the edit rule's refusal (9) |
+| `scripts/externalspec.py` | a spec kept outside the repo: what a `bind-spec` names, and the copy reviewers read |
 | `scripts/config.py` | reads `config.json` |
 | `scripts/codexstate.py` | Codex's state for a review round, read from its status card and its known comment forms - a pure function the poller calls |
 | `scripts/claimcheck.py` | the claim check's rules - pure functions of a check, its lineages and git's answers |

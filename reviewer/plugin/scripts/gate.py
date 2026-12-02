@@ -22,6 +22,7 @@ import assessment
 import briefs
 import claimgate
 import decisions
+import externalspec
 import facts
 import github
 from hookio import (block, block_decision, claim_checks_mode, deny, escalate_to, log_error, max_review_files, mode,
@@ -129,6 +130,11 @@ def _names(state: dict, word: str) -> bool:
 
 def _reshape_brief(state: dict, ruling: dict) -> str:
     """The RESHAPE_SPEC ruling the user carries to planning, and what its notice on the spec's issue failed to do."""
+    external = state.get("external_spec")
+    if external is not None:
+        return (f"It was held by a RESHAPE_SPEC ruling. {reshape.summary(externalspec.describe(external), ruling)} "
+                f"Reshape the spec there, commit it, and bind this PR to that commit: {externalspec.COMMAND} "
+                f"{state['repo']}#{state['pr']} {external['repo']}/{external['folder']}@<commit>.")
     folder = briefs.spec_folder(state)
     if folder is None:
         return (f"It was held by a RESHAPE_SPEC ruling. Open decision: {ruling['user_decision']} This PR has no spec. "
@@ -197,7 +203,7 @@ def on_prompt(payload: dict, switch: str) -> dict | None:
     prompt = payload.get("prompt", "")
     if first_words(prompt, 1) == [policy.PLUGIN]:
         return on_switch(payload, first_line(prompt), switch)
-    out = _on_release(payload, prompt)
+    out = _on_release(payload, prompt) or _on_bind(payload, prompt)
     if switch == "unreadable":
         out = {**(out or {}), **_unreadable_switch(payload)}
     return out
@@ -210,6 +216,68 @@ def _on_release(payload: dict, prompt: str) -> dict | None:
     if len(typed) == 2 and typed[0] == "override":
         return shimgate.on_prompt(payload, typed[1])
     return None
+
+
+def _on_bind(payload: dict, prompt: str) -> dict | None:
+    typed = first_words(prompt, 3)
+    if typed[:1] != [externalspec.COMMAND]:
+        return None
+    return _tell("UserPromptSubmit", _bind(payload, typed[1:], first_line(prompt)[:200]))
+
+
+def _bind(payload: dict, words: list[str], line: str) -> str:
+    """Answers `bind-spec owner/repo#N <spec folder>[@<commit>]`: binds the PR to that spec, kept outside its repo,
+    for every round from its next launch. A relative folder is read from the project folder, which the model's `cd`
+    does not move."""
+    named = PullRequest.named(words[0]) if words else None
+    if named is None or len(words) < 2:
+        return f"Nothing was bound: type {externalspec.USAGE}, the PR by its full name."
+    pr, event, said = int(named.number), Target(named.repo, int(named.number)), []
+
+    def admit(state: dict) -> None:
+        """Refuses a binding while the PR's round has not ended, unless the copy that round reads is lost for good:
+        then no launch of it can run, and only a new binding lets the PR go on."""
+        running = externalspec.unfinished(state)
+        if running and not _copy_lost(state):
+            raise ValueError(f"{named}'s round {running['ref']} has not ended, and its reviewers were told the spec it "
+                             "opened with. Bind again once it is clean or assessed")
+        if running:
+            said.append(f"The spec round {running['ref']} opened with can no longer be read, so its assessment reads "
+                        "this one.")
+        externalspec.adopt(state, binding)
+        if policy.locked(state):
+            said.append(f"{named} is still held; the user releases it with `unlock {named}`.")
+
+    try:
+        binding = externalspec.resolve(words[1], os.environ.get("CLAUDE_PROJECT_DIR") or payload.get("cwd")
+                                       or os.getcwd())
+        own = worktree.locate(binding["repo"])
+        if own is not None and own.slug.lower() == named.repo:
+            raise ValueError(f"{binding['repo']} is a checkout of {named.repo} itself. A spec folder in the PR's own "
+                             "repo is named by the review-round launch's spec argument")
+        externalspec.ensure_copy(binding)
+        binding.update(at=ledger.stamp(datetime.now(timezone.utc)), by=f"user prompt: {line}")
+        ledger.bind_spec(named.repo, pr, binding, admit)
+    except (ValueError, RuntimeError) as exc:
+        record(payload, "bind-spec", "refused", f"{line}: {exc}", event)
+        return f"{exc}. Nothing was bound."
+    record(payload, "bind-spec", "bound", externalspec.describe(binding), event)
+    if externalspec.differs_on_disk(binding):
+        said.insert(0, f"{binding['folder']} on disk differs from that commit; only the commit is bound.")
+    return " ".join([f"{named} is bound to spec folder {externalspec.describe(binding)}. From its next launch, every "
+                     f"review round of {named} grades the change against that commit's spec.md, read from the copy in "
+                     f"{externalspec.copy_path(binding)}. To change the spec, commit it there and bind again.", *said])
+
+
+def _copy_lost(state: dict) -> bool:
+    """Whether the PR is bound to a spec kept outside the repo whose copy can no longer be made."""
+    if "external_spec" not in state:
+        return False
+    try:
+        externalspec.ensure_copy(state["external_spec"])
+    except RuntimeError:
+        return True
+    return False
 
 
 def _unlock(payload: dict, ref: str) -> dict:
@@ -457,23 +525,11 @@ class SpecStep:
     holds: dict | None = None
 
 
-def _spec_md_blob(root: str, head: str, folder: str) -> str | None:
-    """The blob id of `folder`/spec.md at commit `head`; None when it is missing or empty there. RuntimeError, in
-    git's words, when git cannot say."""
-    path = f"{folder}/spec.md"
-    for entry in worktree.git(root, "ls-tree", "-l", "-z", head, "--", path).split("\0"):
-        meta, _, name = entry.partition("\t")
-        if name == path:
-            _, kind, blob, size = meta.split()
-            return blob if kind == "blob" and size != "0" else None
-    return None
-
-
 def _head_spec_md(root: str, head: str, folder: str, restore: str) -> tuple[str | None, str | None]:
     """(the blob id of `folder`/spec.md at `head`, None), or (None, the refusal) when it is missing, empty or git
     cannot read it. `restore` is the next step when it is missing or empty."""
     try:
-        blob = _spec_md_blob(root, head, folder)
+        blob = worktree.nonempty_blob(root, head, f"{folder}/spec.md")
     except RuntimeError as exc:
         return None, f'Step "spec.md": git could not read {folder}/spec.md at {head}: {exc}'
     if blob is None:
@@ -503,9 +559,16 @@ def _spec_text(state: dict, root: str, head: str, head_blob: str) -> SpecStep:
 
 
 def _spec_step(args: dict, state: dict, stage: str, root: str, head: str) -> SpecStep:
-    """A review-round launch's `spec`, checked in this order: present, null or a non-empty string, the folder's
-    shape, the PR's binding, its spec.md at `head` (the commit the round reviews), then the bound text."""
+    """A review-round launch's `spec`, checked in this order: null or absent on a PR the user bound to a spec kept
+    outside the repo, which the round reads instead; else present, null or a non-empty string, the folder's shape, the
+    PR's binding, its spec.md at `head` (the commit the round reviews), then the bound text."""
     review_call = policy.review_call(state, stage)
+    if "external_spec" in state:
+        if args.get("spec") is None:
+            return SpecStep({})
+        return SpecStep({}, f"The user bound this PR to spec folder {externalspec.describe(state['external_spec'])}, "
+                            f"kept outside the repo, and the round reads it from there: a launch names no spec folder "
+                            f"of its own. Next step: {review_call}.")
     if "spec" not in args:
         return SpecStep({}, "args.spec is missing: a review round names the spec folder its PR is reviewed against, "
                             f"or null for a change that needs no spec. Next step: {review_call}.")
@@ -610,7 +673,15 @@ def on_workflow(payload: dict, deadline: adrkit.Deadline) -> dict | None:
     spent = {"gh calls": time.monotonic() - started}
     event = Target(where.slug, pr, where.branch, where.root)
     head = worktree.head_sha(where.root)
-    with ledger.open_checkouts_ledger(where.slug, pr, where.branch, head) as state:
+    with ledger.open_checkouts_ledger(where.slug, pr, where.branch, head) as (state, binding):
+        # A round that has not ended keeps the spec its reviewers were told; bind-spec waits for it too.
+        if binding is not None and not externalspec.unfinished(state):
+            externalspec.adopt(state, binding)
+        if "external_spec" in state:
+            try:
+                externalspec.ensure_copy(state["external_spec"])
+            except RuntimeError as exc:
+                return block(payload, action, str(exc), event)
         if call["name"] == ASSESS_ROUND:
             decision = policy.launch_assess(state)
             if not decision.allow:

@@ -364,6 +364,22 @@ def tree_blob(root: str, tree: str, path: str) -> str | None:
     return found.stdout.strip() if found.returncode == 0 else None
 
 
+def nonempty_blob(root: str, commit: str, path: str) -> str | None:
+    """The blob id of `path` at `commit`; None when it is missing or empty there. RuntimeError, in git's words, when
+    git cannot say."""
+    for entry in git(root, "ls-tree", "-l", "-z", commit, "--", path).split("\0"):
+        meta, _, name = entry.partition("\t")
+        if name == path:
+            _, kind, blob, size = meta.split()
+            return blob if kind == "blob" and size != "0" else None
+    return None
+
+
+def blob_bytes(root: str, blob: str) -> bytes:
+    """Blob `blob`'s bytes as git holds them. RuntimeError, in git's words, when git cannot read it."""
+    return as_bytes(_output(root, "cat-file", "blob", blob))
+
+
 def unstaged(root: str) -> list[str]:
     """Tracked files whose checkout differs from the index."""
     return _listed(root, *_DIFF, "--name-only", "-z")

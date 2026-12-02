@@ -87,6 +87,12 @@ CREATE TABLE IF NOT EXISTS shim_bugs (
   doc  TEXT NOT NULL,
   PRIMARY KEY (repo, id)
 );
+CREATE TABLE IF NOT EXISTS spec_bindings (
+  repo TEXT    NOT NULL,
+  pr   INTEGER NOT NULL,
+  doc  TEXT    NOT NULL,
+  PRIMARY KEY (repo, pr)
+);
 """
 
 
@@ -185,13 +191,14 @@ def open_ledger(repo: str, pr: int):
 
 @contextmanager
 def open_checkouts_ledger(repo: str, pr: int, branch: str, head: str):
-    """PR `pr`'s ledger, opened as open_ledger opens it, for a checkout of `branch` at commit `head` that GitHub has
-    just said means `pr`. That answer is saved with it, so every later lookup at `head` agrees with what the block
-    records, a PR opened in place of another at the same commit included."""
+    """(PR `pr`'s ledger, opened as open_ledger opens it, the user's spec binding of the PR or None, read in the same
+    transaction) for a checkout of `branch` at commit `head` that GitHub has just said means `pr`. That answer is
+    saved with it, so every later lookup at `head` agrees with what the block records, a PR opened in place of another
+    at the same commit included."""
     with _transaction() as conn:
         state = _load(conn, repo, pr)
         state["branch"] = branch
-        yield state
+        yield state, _spec_binding(conn, repo, pr)
         _save(conn, state)
         _keep_open_pr(conn, repo, branch, head, pr)
 
@@ -212,6 +219,34 @@ def names(repo: str, branch: str) -> bool:
     with closing(_connect()) as conn:
         return conn.execute("SELECT 1 FROM ledgers WHERE repo = ? AND json_extract(doc, '$.branch') = ? LIMIT 1",
                             (repo, branch)).fetchone() is not None
+
+
+def _spec_binding(conn: sqlite3.Connection, repo: str, pr: int) -> dict | None:
+    row = conn.execute("SELECT doc FROM spec_bindings WHERE repo = ? AND pr = ?", (repo.lower(), pr)).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+def spec_binding(repo: str, pr: int) -> dict | None:
+    """The spec kept outside the repo that the user last bound PR `pr` to with `bind-spec`; None when they bound
+    none. Keyed by the repo's name in lower case: the user types it in any case, and a checkout's origin spells it
+    in its own."""
+    with closing(_connect()) as conn:
+        return _spec_binding(conn, repo, pr)
+
+
+def bind_spec(repo: str, pr: int, binding: dict, admit) -> dict | None:
+    """Saves the user's `binding` of PR `pr` and, when the PR has a ledger (its repo named in any case), lets
+    `admit(ledger)` refuse it by raising or put it in the ledger, all in one transaction: no round opens between the
+    check and the save. The ledger as saved; None when the PR has none yet."""
+    with _transaction() as conn:
+        row = conn.execute("SELECT repo FROM ledgers WHERE lower(repo) = ? AND pr = ?", (repo.lower(), pr)).fetchone()
+        state = _load(conn, row[0], pr) if row else None
+        if state is not None:
+            admit(state)
+            _save(conn, state)
+        conn.execute("INSERT OR REPLACE INTO spec_bindings (repo, pr, doc) VALUES (?, ?, ?)",
+                     (repo.lower(), pr, json.dumps(binding)))
+    return state
 
 
 def _keep_open_pr(conn: sqlite3.Connection, repo: str, branch: str, head: str, pr: int) -> None:

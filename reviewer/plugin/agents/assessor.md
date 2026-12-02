@@ -25,8 +25,9 @@ the round verdicts admissible for this round, and `facts` computed from git and 
 are measurements: build on them, do not re-argue them. Copy `brief_token` into your answer; without it
 the answer is rejected.
 
-The brief quotes no spec. When `spec_folder` is set, read `<spec_folder>/spec.md` in the checkout
-yourself.
+The brief quotes no spec. When `spec_folder` is set, read `<spec_folder>/spec.md` yourself: a relative
+`spec_folder` is in the checkout, and an absolute one is the copy of a spec kept outside the repo, which the
+user bound the PR to.
 
 ## Rule on each finding
 
